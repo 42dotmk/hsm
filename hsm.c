@@ -2,14 +2,19 @@
  *
  * Joins its arguments into one command line, sends it over the unix socket
  * and prints the reply.  No arguments means "status".  Exits nonzero when
- * the daemon replies with an error or cannot be reached.
+ * the daemon replies with an error or cannot be reached.  "check NAME"
+ * keeps asking for up to checkwait seconds until the service runs, so a
+ * run script can wait for a dependency like runit's "sv check" does.
+ * Root talks to the system hsmd (sys_sockpath), everyone else to their own.
  */
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "config.h"
@@ -22,12 +27,41 @@ static void homepath(char *dst, size_t len, const char *p) {
         snprintf(dst, len, "%s/%s", home ? home : ".", p);
 }
 
-int main(int argc, char *argv[]) {
+/* one round trip: the NUL-terminated reply lands in buf; -1 = no daemon */
+static ssize_t query(const char *path, const char *cmd, char *buf, size_t len) {
     struct sockaddr_un sa;
-    char cmd[512] = "status", buf[4096];
-    int fd, i, err = 0, first = 1;
+    ssize_t n, total = 0;
+    int fd;
+
+    if (strlen(path) >= sizeof(sa.sun_path)) {
+        fprintf(stderr, "hsm: socket path too long: %s\n", path);
+        return -1;
+    }
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    memcpy(sa.sun_path, path, strlen(path) + 1);
+    if ((fd = socket(AF_UNIX, SOCK_STREAM, 0)) < 0 ||
+        connect(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+        fprintf(stderr, "hsm: cannot reach hsmd at %s: %s\n", path,
+                strerror(errno));
+        return -1;
+    }
+    dprintf(fd, "%s\n", cmd);
+    shutdown(fd, SHUT_WR);
+    while (total < (ssize_t)len - 1 &&
+           (n = read(fd, buf + total, len - 1 - total)) > 0)
+        total += n;
+    close(fd);
+    buf[total] = '\0';
+    return total;
+}
+
+int main(int argc, char *argv[]) {
+    struct timespec pause = {0, 250 * 1000 * 1000};
+    char path[PATH_MAX], cmd[512] = "status", buf[8192];
+    int i, check;
+    time_t deadline;
     size_t off;
-    ssize_t n;
 
     if (argc > 1 && !strcmp(argv[1], "-v")) {
         printf("hsm %s\n", HSM_VERSION);
@@ -35,7 +69,8 @@ int main(int argc, char *argv[]) {
     }
     if (argc > 1 && (!strcmp(argv[1], "-h") || !strcmp(argv[1], "--help"))) {
         fprintf(stderr, "usage: hsm [-v] [status | up NAME | down NAME | "
-                        "restart NAME | rescan]\n");
+                        "restart NAME | check NAME | rescan | poweroff | "
+                        "reboot | halt]\n");
         return 1;
     }
     if (argc > 1) {
@@ -44,26 +79,23 @@ int main(int argc, char *argv[]) {
             off += (size_t)snprintf(cmd + off, sizeof(cmd) - off, "%s%s",
                                     i > 1 ? " " : "", argv[i]);
     }
+    if (getuid() == 0)
+        snprintf(path, sizeof(path), "%s", sys_sockpath);
+    else
+        homepath(path, sizeof(path), sockpath);
 
-    memset(&sa, 0, sizeof(sa));
-    sa.sun_family = AF_UNIX;
-    homepath(sa.sun_path, sizeof(sa.sun_path), sockpath);
-
-    if ((fd = socket(AF_UNIX, SOCK_STREAM, 0)) < 0 ||
-        connect(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
-        fprintf(stderr, "hsm: cannot reach hsmd at %s: %s\n", sa.sun_path,
-                strerror(errno));
-        return 1;
+    check = argc > 2 && !strcmp(argv[1], "check");
+    deadline = time(NULL) + checkwait;
+    for (;;) {
+        if (query(path, cmd, buf, sizeof(buf)) < 0)
+            return 1;
+        if (!check || !strncmp(buf, "ok", 2) || !strncmp(buf, "err:", 4) ||
+            time(NULL) >= deadline)
+            break;
+        nanosleep(&pause, NULL); /* not up yet: ask again */
     }
-    dprintf(fd, "%s\n", cmd);
-    shutdown(fd, SHUT_WR);
-
-    while ((n = read(fd, buf, sizeof(buf))) > 0) {
-        if (first && n >= 4 && !memcmp(buf, "err:", 4))
-            err = 1;
-        first = 0;
-        fwrite(buf, 1, (size_t)n, stdout);
-    }
-    close(fd);
-    return err;
+    fputs(buf, stdout);
+    if (check)
+        return strncmp(buf, "ok", 2) != 0;
+    return strncmp(buf, "err:", 4) == 0;
 }
